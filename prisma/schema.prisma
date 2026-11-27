@@ -1,0 +1,263 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum BusinessType {
+  SUPERMARKET
+  PHARMACY
+  BOTH
+}
+enum Role {
+  OWNER
+  ADMIN
+  MANAGER
+  CASHIER
+  SALES_REP
+  STOREKEEPER
+  PHARMACIST
+}
+enum UserStatus {
+  PENDING
+  ACTIVE
+  ON_LEAVE
+  SUSPENDED
+}
+enum PoStatus {
+  PENDING
+  DELIVERED
+  CANCELLED
+}
+enum Plan {
+  BASIC
+  PRO
+  ENTERPRISE
+}
+
+// ---------- Tenancy ----------
+model Business {
+  id             String          @id @default(cuid())
+  name           String
+  type           BusinessType    @default(SUPERMARKET)
+  phone          String?
+  email          String?
+  address        String?
+  plan           Plan            @default(BASIC)
+  planExpiresAt  DateTime?
+  createdAt      DateTime        @default(now())
+  stores         Store[]
+  users          User[]
+  invitations    Invitation[]
+  categories     Category[]
+  products       Product[]
+  suppliers      Supplier[]
+  customers      Customer[]
+  purchaseOrders PurchaseOrder[]
+  sales          Sale[]
+  auditLogs      AuditLog[]
+}
+
+model Store {
+  id             String          @id @default(cuid())
+  businessId     String
+  name           String
+  location       String?
+  isMain         Boolean         @default(false)
+  active         Boolean         @default(true)
+  managerId      String?
+  business       Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  users          User[]
+  stock          StockLevel[]
+  sales          Sale[]
+  purchaseOrders PurchaseOrder[]
+  @@index([businessId])
+}
+
+// ---------- Auth & permissions ----------
+model User {
+  id            String     @id @default(cuid())
+  businessId    String
+  storeId       String?
+  fullName      String
+  email         String     @unique
+  phone         String?
+  passwordHash  String
+  role          Role
+  // Effective permissions: copied from role defaults at creation, then editable by admin.
+  permissions   String[]
+  status        UserStatus @default(ACTIVE)
+  emailVerified Boolean    @default(false)
+  verifyToken   String?    @unique
+  resetToken    String?    @unique
+  resetExpires  DateTime?
+  tokenVersion  Int        @default(0)
+  lastLoginAt   DateTime?
+  createdAt     DateTime   @default(now())
+  business      Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  store         Store?     @relation(fields: [storeId], references: [id])
+  sales         Sale[]
+  @@index([businessId])
+}
+
+model Invitation {
+  id          String    @id @default(cuid())
+  businessId  String
+  storeId     String
+  email       String
+  fullName    String?
+  role        Role
+  permissions String[]
+  token       String    @unique
+  expiresAt   DateTime
+  acceptedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  business    Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  @@index([businessId])
+}
+
+// ---------- Inventory ----------
+model Category {
+  id         String    @id @default(cuid())
+  businessId String
+  name       String
+  business   Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  products   Product[]
+  @@unique([businessId, name])
+}
+
+model Product {
+  id           String              @id @default(cuid())
+  businessId   String
+  categoryId   String?
+  name         String
+  sku          String?
+  barcode      String?
+  price        Decimal             @db.Decimal(12, 2)
+  costPrice    Decimal?            @db.Decimal(12, 2)
+  reorderLevel Int                 @default(10)
+  expiryDate   DateTime?
+  imageUrl     String?
+  active       Boolean             @default(true)
+  createdAt    DateTime            @default(now())
+  business     Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  category     Category?           @relation(fields: [categoryId], references: [id])
+  stock        StockLevel[]
+  poItems      PurchaseOrderItem[]
+  saleItems    SaleItem[]
+  @@unique([businessId, barcode])
+  @@index([businessId])
+}
+
+// Stock is tracked per store (branch).
+model StockLevel {
+  id        String  @id @default(cuid())
+  storeId   String
+  productId String
+  quantity  Int     @default(0)
+  store     Store   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  @@unique([storeId, productId])
+}
+
+// ---------- Restock & suppliers ----------
+model Supplier {
+  id         String          @id @default(cuid())
+  businessId String
+  name       String
+  phone      String?
+  email      String?
+  address    String?
+  business   Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  orders     PurchaseOrder[]
+  @@index([businessId])
+}
+
+model PurchaseOrder {
+  id         String              @id @default(cuid())
+  businessId String
+  storeId    String
+  supplierId String
+  number     String
+  status     PoStatus            @default(PENDING)
+  expectedAt DateTime?
+  notes      String?
+  total      Decimal             @db.Decimal(14, 2)
+  createdAt  DateTime            @default(now())
+  business   Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  store      Store               @relation(fields: [storeId], references: [id])
+  supplier   Supplier            @relation(fields: [supplierId], references: [id])
+  items      PurchaseOrderItem[]
+  @@unique([businessId, number])
+}
+
+model PurchaseOrderItem {
+  id        String        @id @default(cuid())
+  orderId   String
+  productId String
+  quantity  Int
+  unitCost  Decimal       @db.Decimal(12, 2)
+  order     PurchaseOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product   Product       @relation(fields: [productId], references: [id])
+}
+
+// ---------- Customers & sales ----------
+model Customer {
+  id         String   @id @default(cuid())
+  businessId String
+  fullName   String
+  phone      String?
+  email      String?
+  createdAt  DateTime @default(now())
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  sales      Sale[]
+  @@index([businessId])
+}
+
+model Sale {
+  id         String     @id @default(cuid())
+  businessId String
+  storeId    String
+  cashierId  String
+  customerId String?
+  discount   Decimal    @default(0) @db.Decimal(12, 2)
+  total      Decimal    @db.Decimal(14, 2)
+  paymentMethod String  @default("CASH")
+  receiptNo  String?
+  createdAt  DateTime   @default(now())
+  business   Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  store      Store      @relation(fields: [storeId], references: [id])
+  cashier    User       @relation(fields: [cashierId], references: [id])
+  customer   Customer?  @relation(fields: [customerId], references: [id])
+  items      SaleItem[]
+  @@index([businessId, createdAt])
+  @@unique([businessId, receiptNo])
+}
+
+model SaleItem {
+  id        String  @id @default(cuid())
+  saleId    String
+  productId String
+  quantity  Int
+  unitPrice Decimal @db.Decimal(12, 2)
+  sale      Sale    @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  product   Product @relation(fields: [productId], references: [id])
+}
+
+// ---------- Audit ----------
+model AuditLog {
+  id         String   @id @default(cuid())
+  businessId String
+  userId     String?
+  action     String
+  entity     String?
+  entityId   String?
+  meta       Json?
+  createdAt  DateTime @default(now())
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  @@index([businessId, createdAt])
+}
