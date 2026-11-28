@@ -12,7 +12,7 @@ salesRouter.use(requireAuth);
 
 const DAY = 86_400_000;
 const round2 = (n: number) => Math.round(n * 100) / 100;
-class SaleError extends Error {}
+class SaleError extends Error { }
 
 const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
 
@@ -25,11 +25,13 @@ salesRouter.get("/products", requirePermission("sales.create"), async (req, res)
     where: {
       businessId: req.user!.businessId, active: true,
       ...(categoryId && { categoryId }),
-      ...(search && { OR: [
-        { name: { contains: search, mode: "insensitive" as const } },
-        { sku: { contains: search, mode: "insensitive" as const } },
-        { barcode: { contains: search } },
-      ] }),
+      ...(search && {
+        OR: [
+          { name: { contains: search, mode: "insensitive" as const } },
+          { sku: { contains: search, mode: "insensitive" as const } },
+          { barcode: { contains: search } },
+        ]
+      }),
     },
     include: { category: true, stock: { where: { storeId } } }, orderBy: { name: "asc" }, take: 60,
   });
@@ -123,6 +125,9 @@ salesRouter.post("/", requirePermission("sales.create"), async (req, res) => {
         },
         include: receiptInclude,
       });
+    }, {
+      maxWait: 10000,
+      timeout: 15000,
     });
     res.status(201).json(await toReceipt(sale));
   } catch (e) {
@@ -154,8 +159,10 @@ salesRouter.get("/", canSeeSales, async (req, res) => {
   ]);
   res.json({
     total, page: pg, pageSize: take,
-    items: rows.map((s) => ({ id: s.id, receiptNo: s.receiptNo, total: Number(s.total), paymentMethod: s.paymentMethod,
-      createdAt: s.createdAt, cashier: s.cashier.fullName, customer: s.customer?.fullName ?? null, itemCount: s._count.items })),
+    items: rows.map((s) => ({
+      id: s.id, receiptNo: s.receiptNo, total: Number(s.total), paymentMethod: s.paymentMethod,
+      createdAt: s.createdAt, cashier: s.cashier.fullName, customer: s.customer?.fullName ?? null, itemCount: s._count.items
+    })),
   });
 });
 

@@ -14,6 +14,7 @@ import { customersRouter } from "./routes/customers";
 import { settingsRouter } from "./routes/settings";
 import { subscriptionsRouter } from "./routes/subscriptions";
 import { dashboardRouter } from "./routes/dashboard";
+import { salesRouter } from "./routes/sales";
 
 export const app = express();
 
@@ -35,6 +36,7 @@ app.use("/api/customers", customersRouter);
 app.use("/api/settings", settingsRouter);
 app.use("/api/subscriptions", subscriptionsRouter);
 app.use("/api/dashboard", dashboardRouter);
+app.use("/api/sales", salesRouter);
 
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error(err);
