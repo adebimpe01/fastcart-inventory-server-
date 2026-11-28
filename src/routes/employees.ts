@@ -63,11 +63,22 @@ employeesRouter.post("/invitations/:id/resend", ...manage, async (req, res) => {
     prisma.business.findUnique({ where: { id: businessId }, select: { name: true } }),
     prisma.user.findUnique({ where: { id: actorId }, select: { fullName: true } }),
   ]);
+  const inviteUrl = `${process.env.CLIENT_URL}/accept-invite?token=${inv.token}`;
+
   const delivery = await sendInviteEmail(inv.email, {
-    inviter: inviter?.fullName ?? "Your administrator", business: biz?.name ?? "your business", role: inv.role,
-    url: `${process.env.CLIENT_URL}/accept-invite?token=${inv.token}`,
+    inviter: inviter?.fullName ?? "Your administrator",
+    business: biz?.name ?? "your business",
+    role: inv.role,
+    url: inviteUrl,
   });
-  res.json({ delivery });
+
+  res.json({
+    message: delivery === "sent"
+      ? "Invitation email sent successfully."
+      : "Invitation renewed, but the email could not be sent. Copy and share the invitation link manually.",
+    delivery,
+    inviteUrl,
+  });
 });
 
 // ---- List (tenant-scoped, filterable, paginated) ----
@@ -78,10 +89,12 @@ employeesRouter.get("/", ...manage, async (req, res) => {
     ...(role && { role: role as any }),
     ...(storeId && { storeId }),
     ...(status && { status: status as any }),
-    ...(search && { OR: [
-      { fullName: { contains: search, mode: "insensitive" as const } },
-      { email: { contains: search, mode: "insensitive" as const } },
-    ] }),
+    ...(search && {
+      OR: [
+        { fullName: { contains: search, mode: "insensitive" as const } },
+        { email: { contains: search, mode: "insensitive" as const } },
+      ]
+    }),
   };
   const take = Math.min(Math.max(Number(pageSize) || 10, 1), 100);
   const pg = Math.max(Number(page) || 1, 1);
@@ -89,8 +102,10 @@ employeesRouter.get("/", ...manage, async (req, res) => {
     prisma.user.count({ where }),
     prisma.user.findMany({
       where, take, skip: (pg - 1) * take, orderBy: { createdAt: "desc" },
-      select: { id: true, fullName: true, email: true, phone: true, role: true, status: true,
-        permissions: true, createdAt: true, store: { select: { id: true, name: true } } },
+      select: {
+        id: true, fullName: true, email: true, phone: true, role: true, status: true,
+        permissions: true, createdAt: true, store: { select: { id: true, name: true } }
+      },
     }),
   ]);
   res.json({ total, page: pg, pageSize: take, items });
@@ -101,8 +116,10 @@ employeesRouter.get("/:id", ...manage, async (req, res) => {
   const { businessId } = req.user!;
   const u = await prisma.user.findFirst({
     where: { id: req.params.id, businessId },
-    select: { id: true, fullName: true, email: true, phone: true, role: true, status: true, permissions: true,
-      createdAt: true, lastLoginAt: true, store: { select: { id: true, name: true } } },
+    select: {
+      id: true, fullName: true, email: true, phone: true, role: true, status: true, permissions: true,
+      createdAt: true, lastLoginAt: true, store: { select: { id: true, name: true } }
+    },
   });
   if (!u) return res.status(404).json({ error: "Employee not found" });
   const activity = await prisma.auditLog.findMany({
@@ -151,8 +168,12 @@ employeesRouter.patch("/:id", ...manage, async (req, res) => {
     },
     select: { id: true, role: true, status: true, permissions: true },
   });
-  await prisma.auditLog.create({ data: { businessId: actor.businessId, userId: actor.id,
-    action: "employee.update", entity: "User", entityId: target.id, meta: d as any } });
+  await prisma.auditLog.create({
+    data: {
+      businessId: actor.businessId, userId: actor.id,
+      action: "employee.update", entity: "User", entityId: target.id, meta: d as any
+    }
+  });
   res.json(updated);
 });
 
@@ -179,18 +200,31 @@ employeesRouter.post("/invite", ...manage, async (req, res) => {
   const token = crypto.randomBytes(32).toString("hex");
   const permissions = grantable(actor, d.permissions ? d.permissions.filter(isValidPermission) : ROLE_DEFAULTS[d.role]);
   await prisma.invitation.create({
-    data: { businessId: actor.businessId, storeId: d.storeId, email, fullName: d.fullName,
-      role: d.role, permissions, token, expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000) },
+    data: {
+      businessId: actor.businessId, storeId: d.storeId, email, fullName: d.fullName,
+      role: d.role, permissions, token, expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000)
+    },
   });
   const [biz, inviter] = await Promise.all([
     prisma.business.findUnique({ where: { id: actor.businessId }, select: { name: true } }),
     prisma.user.findUnique({ where: { id: actor.id }, select: { fullName: true } }),
   ]);
+  const inviteUrl = `${process.env.CLIENT_URL}/accept-invite?token=${token}`;
+
   const delivery = await sendInviteEmail(email, {
-    inviter: inviter?.fullName ?? "Your administrator", business: biz?.name ?? "your business", role: d.role,
-    url: `${process.env.CLIENT_URL}/accept-invite?token=${token}`,
+    inviter: inviter?.fullName ?? "Your administrator",
+    business: biz?.name ?? "your business",
+    role: d.role,
+    url: inviteUrl,
   });
-  res.status(201).json({ message: "Invitation created", delivery });
+
+  res.status(201).json({
+    message: delivery === "sent"
+      ? "Invitation created and email sent successfully."
+      : "Invitation created successfully, but the email could not be sent. Copy and share the invitation link manually.",
+    delivery,
+    inviteUrl,
+  });
 });
 
 // ---- Public invitation endpoints ----
@@ -207,10 +241,13 @@ invitationsRouter.post("/:token/accept", async (req, res) => {
   if (!inv || inv.acceptedAt || inv.expiresAt < new Date()) return res.status(404).json({ error: "Invitation invalid or expired" });
 
   await prisma.$transaction([
-    prisma.user.create({ data: {
-      businessId: inv.businessId, storeId: inv.storeId, fullName: p.data.fullName, phone: p.data.phone,
-      email: inv.email, passwordHash: await bcrypt.hash(p.data.password, 12),
-      role: inv.role, permissions: inv.permissions, emailVerified: true, status: "ACTIVE" } }),
+    prisma.user.create({
+      data: {
+        businessId: inv.businessId, storeId: inv.storeId, fullName: p.data.fullName, phone: p.data.phone,
+        email: inv.email, passwordHash: await bcrypt.hash(p.data.password, 12),
+        role: inv.role, permissions: inv.permissions, emailVerified: true, status: "ACTIVE"
+      }
+    }),
     prisma.invitation.update({ where: { id: inv.id }, data: { acceptedAt: new Date() } }),
   ]);
   res.status(201).json({ message: "Account created. You can now log in." });
