@@ -17,6 +17,7 @@ import { dashboardRouter } from "./routes/dashboard";
 import { salesRouter } from "./routes/sales";
 
 export const app = express();
+app.set("trust proxy", 1);
 
 app.use(helmet());
 app.use(cors({ origin: process.env.CLIENT_URL, credentials: true }));

@@ -1,45 +1,67 @@
-import nodemailer, { Transporter } from "nodemailer";
 
-// "sent"    = handed to the SMTP provider
-// "console" = SMTP isn't configured, so the email was printed in the server terminal instead (development)
-// "failed"  = SMTP is configured but sending failed (details are in the server terminal)
-export type Delivery = "sent" | "console" | "failed";
+import { Resend } from "resend";
 
-const configured = () => !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+// "sent" = accepted by Resend
+// "failed" = Resend rejected the request or delivery attempt failed
+export type Delivery = "sent" | "failed";
 
-let transport: Transporter | null = null;
-function getTransport() {
-  if (!transport) {
-    const port = Number(process.env.SMTP_PORT ?? 587);
-    transport = nodemailer.createTransport({
-      host: process.env.SMTP_HOST, port,
-      secure: process.env.SMTP_SECURE === "true" || port === 465, // 465 = SSL, 587 = STARTTLS
-      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
-    });
+const resend = new Resend(process.env.RESEND_API_KEY);
+
+export async function sendMail(opts: {
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+}): Promise<Delivery> {
+  if (!process.env.RESEND_API_KEY) {
+    console.error("[MAIL] RESEND_API_KEY is missing.");
+    return "failed";
   }
-  return transport;
-}
 
-export async function sendMail(opts: { to: string; subject: string; html: string; text: string }): Promise<Delivery> {
-  if (!configured()) {
-    console.log(`\n[MAIL - SMTP not configured, printing instead]\nTo: ${opts.to}\nSubject: ${opts.subject}\n\n${opts.text}\n`);
-    return "console";
-  }
   try {
-    await getTransport().sendMail({ from: process.env.MAIL_FROM ?? `FastCart <${process.env.SMTP_USER}>`, ...opts });
+    const { data, error } = await resend.emails.send({
+      from: process.env.MAIL_FROM ?? "FastCart <onboarding@resend.dev>",
+      to: opts.to,
+      subject: opts.subject,
+      html: opts.html,
+      text: opts.text,
+    });
+
+    if (error) {
+      console.error("[MAIL] Resend error:", error);
+      return "failed";
+    }
+
+    console.log(`[MAIL] Email accepted by Resend. ID: ${data?.id}`);
     return "sent";
   } catch (err) {
-    console.error(`[MAIL] Failed to send "${opts.subject}" to ${opts.to}:`, err);
+    console.error("[MAIL] Failed to send email:", err);
     return "failed";
   }
 }
 
 // ---------------- templates ----------------
-const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-const humanize = (role: string) => role.toLowerCase().split("_").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+const esc = (s: string) =>
+  s.replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 
-function layout(o: { preheader: string; heading: string; paragraphs: string[]; button: string; url: string; note: string }) {
-  const body = o.paragraphs.map((p) => `<p style="margin:0 0 16px;font-size:15px;line-height:24px;color:#334155;">${p}</p>`).join("");
+const humanize = (role: string) =>
+  role.toLowerCase().split("_").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+
+function layout(o: {
+  preheader: string;
+  heading: string;
+  paragraphs: string[];
+  button: string;
+  url: string;
+  note: string;
+}) {
+  const body = o.paragraphs
+    .map((p) => `<p style="margin:0 0 16px;font-size:15px;line-height:24px;color:#334155;">${p}</p>`)
+    .join("");
+
   return `<!doctype html><html><body style="margin:0;padding:0;background:#f1f5f9;font-family:Segoe UI,Helvetica,Arial,sans-serif;">
 <span style="display:none;max-height:0;overflow:hidden;opacity:0;">${esc(o.preheader)}</span>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f9;padding:32px 12px;"><tr><td align="center">
@@ -60,31 +82,60 @@ function layout(o: { preheader: string; heading: string; paragraphs: string[]; b
 
 export function sendVerificationEmail(to: string, name: string, url: string) {
   return sendMail({
-    to, subject: "Verify your FastCart account",
-    html: layout({ preheader: "Confirm your email to activate your account.", heading: `Welcome, ${esc(name.split(" ")[0])}!`,
+    to,
+    subject: "Verify your FastCart account",
+    html: layout({
+      preheader: "Confirm your email to activate your account.",
+      heading: `Welcome, ${esc(name.split(" ")[0])}!`,
       paragraphs: ["Thanks for creating your FastCart business account. Please confirm your email address to activate it."],
-      button: "Verify my email", url, note: "If you didn't create this account, you can safely ignore this email." }),
+      button: "Verify my email",
+      url,
+      note: "If you didn't create this account, you can safely ignore this email.",
+    }),
     text: `Welcome to FastCart, ${name}!\n\nConfirm your email to activate your account:\n${url}\n\nIf you didn't create this account, ignore this email.`,
   });
 }
 
-export function sendInviteEmail(to: string, o: { inviter: string; business: string; role: string; url: string }) {
+export function sendInviteEmail(to: string, o: {
+  inviter: string;
+  business: string;
+  role: string;
+  url: string;
+}) {
   const role = humanize(o.role);
+
   return sendMail({
-    to, subject: `${o.inviter} invited you to ${o.business} on FastCart`,
-    html: layout({ preheader: `Join ${o.business} as ${role}.`, heading: `Join ${esc(o.business)} on FastCart`,
-      paragraphs: [`<b>${esc(o.inviter)}</b> has invited you to join <b>${esc(o.business)}</b> as <b>${esc(role)}</b>.`, "Set your name and password to get started."],
-      button: "Accept invitation", url: o.url, note: "This invitation expires in 7 days. If you weren't expecting it, you can ignore this email." }),
+    to,
+    subject: `${o.inviter} invited you to ${o.business} on FastCart`,
+    html: layout({
+      preheader: `Join ${o.business} as ${role}.`,
+      heading: `Join ${esc(o.business)} on FastCart`,
+      paragraphs: [
+        `<b>${esc(o.inviter)}</b> has invited you to join <b>${esc(o.business)}</b> as <b>${esc(role)}</b>.`,
+        "Set your name and password to get started.",
+      ],
+      button: "Accept invitation",
+      url: o.url,
+      note: "This invitation expires in 7 days. If you weren't expecting it, you can ignore this email.",
+    }),
     text: `${o.inviter} invited you to join ${o.business} on FastCart as ${role}.\n\nAccept the invitation (valid for 7 days):\n${o.url}`,
   });
 }
 
 export function sendPasswordResetEmail(to: string, name: string, url: string) {
   return sendMail({
-    to, subject: "Reset your FastCart password",
-    html: layout({ preheader: "Use this link to choose a new password.", heading: "Reset your password",
-      paragraphs: [`Hi ${esc(name.split(" ")[0])}, we received a request to reset your FastCart password. This link works for 1 hour.`],
-      button: "Choose a new password", url, note: "If you didn't ask for this, ignore this email. Your password won't change." }),
+    to,
+    subject: "Reset your FastCart password",
+    html: layout({
+      preheader: "Use this link to choose a new password.",
+      heading: "Reset your password",
+      paragraphs: [
+        `Hi ${esc(name.split(" ")[0])}, we received a request to reset your FastCart password. This link works for 1 hour.`,
+      ],
+      button: "Choose a new password",
+      url,
+      note: "If you didn't ask for this, ignore this email. Your password won't change.",
+    }),
     text: `Hi ${name},\n\nReset your FastCart password (link valid for 1 hour):\n${url}\n\nIf you didn't ask for this, ignore this email.`,
   });
 }
