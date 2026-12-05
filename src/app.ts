@@ -16,6 +16,7 @@ import { subscriptionsRouter } from "./routes/subscriptions";
 import { dashboardRouter } from "./routes/dashboard";
 import { salesRouter } from "./routes/sales";
 import { reportsRouter } from "./routes/reports";
+import { searchRouter } from "./routes/search";
 
 export const app = express();
 app.set("trust proxy", 1);
@@ -40,6 +41,7 @@ app.use("/api/subscriptions", subscriptionsRouter);
 app.use("/api/dashboard", dashboardRouter);
 app.use("/api/reports", reportsRouter);
 app.use("/api/sales", salesRouter);
+app.use("/api/search", searchRouter);
 
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error(err);
