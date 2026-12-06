@@ -118,6 +118,76 @@ productsRouter.get("/", requirePermission("inventory.view"), async (req, res) =>
   res.json({ total: rows.length, page: pg, pageSize: take, items: rows.slice((pg - 1) * take, pg * take) });
 });
 
+const bulkItemSchema = z.object({
+  name: z.string().trim().min(1, "Name is required"),
+  category: z.string().trim().optional().nullable(),
+  sku: z.string().trim().optional().nullable(),
+  barcode: z.string().trim().optional().nullable(),
+  price: z.number().min(0),
+  costPrice: z.number().min(0).optional().nullable(),
+  reorderLevel: z.number().int().min(0).default(10),
+  expiryDate: z.string().optional().nullable(),
+  initialStock: z.number().int().min(0).default(0),
+});
+
+// ---- Bulk import products (CSV / starter catalog) ----
+productsRouter.post("/bulk", requirePermission("inventory.update"), async (req, res) => {
+  const parsed = z.object({ items: z.array(bulkItemSchema).min(1).max(200) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid product list" });
+
+  const { businessId } = req.user!;
+  const storeId = await resolveStore(req);
+  const existingCats = await prisma.category.findMany({ where: { businessId } });
+  const catMap = new Map(existingCats.map((c) => [c.name.toLowerCase(), c.id]));
+
+  let created = 0;
+  let skipped = 0;
+
+  for (const item of parsed.data.items) {
+    let categoryId: string | null = null;
+    if (item.category) {
+      const key = item.category.toLowerCase();
+      if (catMap.has(key)) {
+        categoryId = catMap.get(key)!;
+      } else {
+        const cat = await prisma.category.create({ data: { businessId, name: item.category } });
+        catMap.set(key, cat.id);
+        categoryId = cat.id;
+      }
+    }
+
+    try {
+      await prisma.product.create({
+        data: {
+          businessId,
+          categoryId,
+          name: item.name,
+          sku: item.sku || null,
+          barcode: item.barcode || null,
+          price: item.price,
+          costPrice: item.costPrice ?? null,
+          reorderLevel: item.reorderLevel,
+          expiryDate: item.expiryDate ? new Date(item.expiryDate) : null,
+          stock: { create: { storeId, quantity: item.initialStock } },
+        },
+      });
+      created++;
+    } catch (e) {
+      if (duplicate(e)) {
+        skipped++;
+        continue;
+      }
+      throw e;
+    }
+  }
+
+  await prisma.auditLog.create({
+    data: { businessId, userId: req.user!.id, action: "product.bulkImport", entity: "Product", meta: { created, skipped } },
+  });
+
+  res.status(201).json({ created, skipped });
+});
+
 productsRouter.get("/:id", requirePermission("inventory.view"), async (req, res) => {
   const p = await loadOne(req.params.id, req.user!.businessId, await resolveStore(req));
   if (!p) return res.status(404).json({ error: "Product not found" });

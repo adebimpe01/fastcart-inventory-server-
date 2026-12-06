@@ -33,6 +33,10 @@ enum PoStatus {
   DELIVERED
   CANCELLED
 }
+enum SaleStatus {
+  COMPLETED
+  REFUNDED
+}
 enum Plan {
   BASIC
   PRO
@@ -226,9 +230,12 @@ model Sale {
   customerId String?
   discount   Decimal    @default(0) @db.Decimal(12, 2)
   total      Decimal    @db.Decimal(14, 2)
-  paymentMethod String  @default("CASH")
-  receiptNo  String?
-  createdAt  DateTime   @default(now())
+  paymentMethod String     @default("CASH")
+  receiptNo     String?
+  status        SaleStatus @default(COMPLETED)
+  refundedAt    DateTime?
+  refundReason  String?
+  createdAt     DateTime   @default(now())
   business   Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
   store      Store      @relation(fields: [storeId], references: [id])
   cashier    User       @relation(fields: [cashierId], references: [id])

@@ -28,7 +28,7 @@ reportsRouter.get("/summary", requirePermission("reports.view"), async (req, res
   const to = new Date();
 
   const sales = await prisma.sale.findMany({
-    where: { businessId, createdAt: { gte: from, lte: to } },
+    where: { businessId, status: "COMPLETED", createdAt: { gte: from, lte: to } },
     select: { createdAt: true, total: true, discount: true,
       items: { select: { quantity: true, unitPrice: true, product: { select: { id: true, name: true, costPrice: true, category: { select: { name: true } } } } } } },
   });

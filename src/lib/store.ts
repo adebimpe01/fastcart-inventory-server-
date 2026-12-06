@@ -5,9 +5,10 @@ import { prisma } from "./prisma";
 // otherwise the user's own store, otherwise the main store.
 export async function resolveStore(req: Request): Promise<string> {
   const u = req.user!;
-  const q = typeof req.query.storeId === "string" ? req.query.storeId : undefined;
+  const headerStore = typeof req.headers["x-store-id"] === "string" ? req.headers["x-store-id"] : undefined;
+  const q = typeof req.query.storeId === "string" ? req.query.storeId : headerStore;
   if (q) {
-    const s = await prisma.store.findFirst({ where: { id: q, businessId: u.businessId } });
+    const s = await prisma.store.findFirst({ where: { id: q, businessId: u.businessId, active: true } });
     if (s) return s.id;
   }
   if (u.storeId) return u.storeId;

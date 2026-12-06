@@ -41,14 +41,14 @@ dashboardRouter.get("/", async (req, res) => {
   const storeId = await resolveStore(req);
 
   const [sales, prev, products, customers, recentSales, logs, stores, allTime] = await Promise.all([
-    prisma.sale.findMany({ where: { businessId, createdAt: { gte: from } }, select: { createdAt: true, total: true, items: { select: { quantity: true, product: { select: { id: true, name: true } } } } } }),
-    prisma.sale.aggregate({ where: { businessId, createdAt: { gte: prevFrom, lt: from } }, _sum: { total: true } }),
+    prisma.sale.findMany({ where: { businessId, status: "COMPLETED", createdAt: { gte: from } }, select: { createdAt: true, total: true, items: { select: { quantity: true, product: { select: { id: true, name: true } } } } } }),
+    prisma.sale.aggregate({ where: { businessId, status: "COMPLETED", createdAt: { gte: prevFrom, lt: from } }, _sum: { total: true } }),
     prisma.product.findMany({ where: { businessId, active: true }, include: { stock: { where: { storeId } } } }),
     prisma.customer.count({ where: { businessId } }),
-    prisma.sale.findMany({ where: { businessId }, orderBy: { createdAt: "desc" }, take: 8, select: { id: true, total: true, createdAt: true, cashier: { select: { fullName: true } } } }),
+    prisma.sale.findMany({ where: { businessId, status: "COMPLETED" }, orderBy: { createdAt: "desc" }, take: 8, select: { id: true, total: true, createdAt: true, cashier: { select: { fullName: true } } } }),
     prisma.auditLog.findMany({ where: { businessId, action: { in: Object.keys(VERBS) } }, orderBy: { createdAt: "desc" }, take: 8 }),
     prisma.store.count({ where: { businessId, active: true } }),
-    prisma.sale.aggregate({ where: { businessId }, _sum: { total: true } }),
+    prisma.sale.aggregate({ where: { businessId, status: "COMPLETED" }, _sum: { total: true } }),
   ]);
 
   // Sales chart + top products

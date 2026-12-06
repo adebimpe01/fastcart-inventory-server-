@@ -58,6 +58,7 @@ async function toReceipt(s: Prisma.SaleGetPayload<{ include: typeof receiptInclu
   const total = Number(s.total), discount = Number(s.discount);
   return {
     id: s.id, receiptNo: s.receiptNo, createdAt: s.createdAt, paymentMethod: s.paymentMethod,
+    status: s.status, refundedAt: s.refundedAt, refundReason: s.refundReason,
     business: { name: b?.name ?? "", phone: b?.phone ?? null, address: b?.address ?? null },
     store: s.store.name, cashier: s.cashier.fullName, customer: s.customer?.fullName ?? null,
     items: s.items.map((i) => ({ name: i.product.name, quantity: i.quantity, unitPrice: Number(i.unitPrice) })),
@@ -161,6 +162,7 @@ salesRouter.get("/", canSeeSales, async (req, res) => {
     total, page: pg, pageSize: take,
     items: rows.map((s) => ({
       id: s.id, receiptNo: s.receiptNo, total: Number(s.total), paymentMethod: s.paymentMethod,
+      status: s.status, refundedAt: s.refundedAt,
       createdAt: s.createdAt, cashier: s.cashier.fullName, customer: s.customer?.fullName ?? null, itemCount: s._count.items
     })),
   });
@@ -170,4 +172,46 @@ salesRouter.get("/:id", canSeeSales, async (req, res) => {
   const s = await prisma.sale.findFirst({ where: { id: req.params.id, ...scope(req) }, include: receiptInclude });
   if (!s) return res.status(404).json({ error: "Sale not found" });
   res.json(await toReceipt(s));
+});
+
+// ---------- Refund a completed sale & restore stock ----------
+salesRouter.post("/:id/refund", requirePermission("sales.refund"), async (req, res) => {
+  const parsed = z.object({ reason: z.string().trim().max(240).optional() }).safeParse(req.body ?? {});
+  if (!parsed.success) return res.status(400).json({ error: "Invalid refund reason" });
+
+  const u = req.user!;
+  const existing = await prisma.sale.findFirst({
+    where: { id: req.params.id, businessId: u.businessId },
+    include: { items: true },
+  });
+  if (!existing) return res.status(404).json({ error: "Sale not found" });
+  if (existing.status === "REFUNDED") return res.status(400).json({ error: "This sale has already been refunded" });
+
+  const updated = await prisma.$transaction(async (tx) => {
+    for (const item of existing.items) {
+      await tx.stockLevel.upsert({
+        where: { storeId_productId: { storeId: existing.storeId, productId: item.productId } },
+        update: { quantity: { increment: item.quantity } },
+        create: { storeId: existing.storeId, productId: item.productId, quantity: item.quantity },
+      });
+    }
+    const sale = await tx.sale.update({
+      where: { id: existing.id },
+      data: { status: "REFUNDED", refundedAt: new Date(), refundReason: parsed.data.reason || null },
+      include: receiptInclude,
+    });
+    await tx.auditLog.create({
+      data: {
+        businessId: u.businessId,
+        userId: u.id,
+        action: "sale.refund",
+        entity: "Sale",
+        entityId: existing.id,
+        meta: { receiptNo: existing.receiptNo, total: Number(existing.total), reason: parsed.data.reason || null },
+      },
+    });
+    return sale;
+  });
+
+  res.json(await toReceipt(updated));
 });
