@@ -18,6 +18,7 @@ import { salesRouter } from "./routes/sales";
 import { reportsRouter } from "./routes/reports";
 import { searchRouter } from "./routes/search";
 import { notificationsRouter } from "./routes/notifications";
+import { aiRouter } from "./routes/ai";
 
 export const app = express();
 app.set("trust proxy", 1);
@@ -46,6 +47,7 @@ app.use("/api/reports", reportsRouter);
 app.use("/api/sales", salesRouter);
 app.use("/api/search", searchRouter);
 app.use("/api/notifications", notificationsRouter);
+app.use("/api/ai", rateLimit({ windowMs: 60 * 1000, limit: 30 }), aiRouter);
 
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error(err);
