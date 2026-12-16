@@ -34,6 +34,7 @@ aiRouter.get("/insights", async (req, res) => {
       totalProducts: snapshot.inventory.totalProducts,
       outOfStock: snapshot.inventory.outOfStock.length,
       lowStock: snapshot.inventory.lowStock.length,
+      expired: snapshot.inventory.expired.length,
       expiringSoon: snapshot.inventory.expiringSoon.length,
       pendingOrders: snapshot.inventory.pendingOrders.length,
       orders7d: snapshot.sales?.orders7d ?? null,
