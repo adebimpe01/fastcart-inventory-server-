@@ -5,6 +5,7 @@ import { resolveStore } from "../lib/store";
 import { requireAuth } from "../middleware/auth";
 import { requirePermission } from "../middleware/permission";
 import { requireAnyPermission } from "../middleware/anyPermission";
+import { syncProductStockLevel } from "../services/fefo";
 
 export const suppliersRouter = Router();
 export const purchaseOrdersRouter = Router();
@@ -152,25 +153,67 @@ purchaseOrdersRouter.post("/", requirePermission("purchaseOrders.create"), async
   res.status(201).json({ id: po.id, number: po.number, total: Number(po.total), status: po.status });
 });
 
-// Mark delivered (adds the stock) or cancelled.
+// Mark delivered (creates ProductBatch records + updates StockLevel) or cancelled.
+const deliverBatchSchema = z.object({
+  itemId: z.string().optional(),
+  productId: z.string(),
+  batchNumber: z.string().trim().max(64).optional(),
+  expiryDate: z.string().optional().nullable(),
+});
+
 purchaseOrdersRouter.patch("/:id/status", requirePermission("inventory.receive"), async (req, res) => {
-  const p = z.object({ status: z.enum(["DELIVERED", "CANCELLED"]) }).safeParse(req.body);
-  if (!p.success) return res.status(400).json({ error: "Invalid status" });
+  const p = z.object({
+    status: z.enum(["DELIVERED", "CANCELLED"]),
+    batches: z.array(deliverBatchSchema).optional(),
+  }).safeParse(req.body);
+  if (!p.success) return res.status(400).json({ error: p.error.issues[0]?.message ?? "Invalid status" });
   const { businessId } = req.user!;
   const po = await prisma.purchaseOrder.findFirst({ where: { id: req.params.id, businessId }, include: { items: true } });
   if (!po) return res.status(404).json({ error: "Order not found" });
   if (po.status !== "PENDING") return res.status(400).json({ error: "Only pending orders can be changed" });
 
-  await prisma.$transaction([
-    prisma.purchaseOrder.update({ where: { id: po.id }, data: { status: p.data.status } }),
-    ...(p.data.status === "DELIVERED"
-      ? po.items.map((i) => prisma.stockLevel.upsert({
-          where: { storeId_productId: { storeId: po.storeId, productId: i.productId } },
-          update: { quantity: { increment: i.quantity } },
-          create: { storeId: po.storeId, productId: i.productId, quantity: i.quantity },
-        }))
-      : []),
-  ]);
-  await prisma.auditLog.create({ data: { businessId, userId: req.user!.id, action: `purchaseOrder.${p.data.status.toLowerCase()}`, entity: "PurchaseOrder", entityId: po.id } });
-  res.json({ message: p.data.status === "DELIVERED" ? "Order received and stock updated" : "Order cancelled" });
+  const batchInputMap = new Map(
+    (p.data.batches ?? []).map((b) => [b.itemId ?? b.productId, b])
+  );
+
+  // Validate expiry dates before transaction
+  for (const b of p.data.batches ?? []) {
+    if (b.expiryDate) {
+      const d = new Date(b.expiryDate);
+      if (Number.isNaN(d.getTime())) {
+        return res.status(400).json({ error: "Invalid expiry date provided" });
+      }
+    }
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.purchaseOrder.update({ where: { id: po.id }, data: { status: p.data.status } });
+    if (p.data.status === "DELIVERED") {
+      for (let idx = 0; idx < po.items.length; idx++) {
+        const i = po.items[idx];
+        const info = batchInputMap.get(i.id) ?? batchInputMap.get(i.productId);
+        const batchNumber = info?.batchNumber?.trim() || `${po.number}-${idx + 1}`;
+        const expiryDate = info?.expiryDate ? new Date(info.expiryDate) : null;
+
+        await tx.productBatch.create({
+          data: {
+            businessId,
+            storeId: po.storeId,
+            productId: i.productId,
+            batchNumber,
+            expiryDate,
+            quantityReceived: i.quantity,
+            remainingQuantity: i.quantity,
+            costPrice: i.unitCost,
+          },
+        });
+        await syncProductStockLevel(tx, po.storeId, i.productId);
+      }
+    }
+    await tx.auditLog.create({
+      data: { businessId, userId: req.user!.id, action: `purchaseOrder.${p.data.status.toLowerCase()}`, entity: "PurchaseOrder", entityId: po.id },
+    });
+  });
+
+  res.json({ message: p.data.status === "DELIVERED" ? "Order received into batches and stock updated" : "Order cancelled" });
 });

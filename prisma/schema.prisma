@@ -64,6 +64,7 @@ model Business {
   purchaseOrders PurchaseOrder[]
   sales          Sale[]
   auditLogs      AuditLog[]
+  batches        ProductBatch[]
 }
 
 model Store {
@@ -79,6 +80,7 @@ model Store {
   stock          StockLevel[]
   sales          Sale[]
   purchaseOrders PurchaseOrder[]
+  batches        ProductBatch[]
   @@index([businessId])
 }
 
@@ -151,6 +153,7 @@ model Product {
   business     Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
   category     Category?           @relation(fields: [categoryId], references: [id])
   stock        StockLevel[]
+  batches      ProductBatch[]
   poItems      PurchaseOrderItem[]
   saleItems    SaleItem[]
   @@unique([businessId, barcode])
@@ -166,6 +169,28 @@ model StockLevel {
   store     Store   @relation(fields: [storeId], references: [id], onDelete: Cascade)
   product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
   @@unique([storeId, productId])
+}
+
+// Batch-level inventory for FEFO (First Expired, First Out).
+model ProductBatch {
+  id                String          @id @default(cuid())
+  businessId        String
+  storeId           String
+  productId         String
+  batchNumber       String
+  expiryDate        DateTime?
+  quantityReceived  Int
+  remainingQuantity Int
+  costPrice         Decimal?        @db.Decimal(12, 2)
+  receivedAt        DateTime        @default(now())
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  business          Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  store             Store           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  product           Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  saleAllocations   SaleItemBatch[]
+  @@index([businessId, storeId, productId])
+  @@index([storeId, productId, expiryDate])
 }
 
 // ---------- Restock & suppliers ----------
@@ -246,13 +271,25 @@ model Sale {
 }
 
 model SaleItem {
-  id        String  @id @default(cuid())
-  saleId    String
-  productId String
-  quantity  Int
-  unitPrice Decimal @db.Decimal(12, 2)
-  sale      Sale    @relation(fields: [saleId], references: [id], onDelete: Cascade)
-  product   Product @relation(fields: [productId], references: [id])
+  id               String          @id @default(cuid())
+  saleId           String
+  productId        String
+  quantity         Int
+  unitPrice        Decimal         @db.Decimal(12, 2)
+  sale             Sale            @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  product          Product         @relation(fields: [productId], references: [id])
+  batchAllocations SaleItemBatch[]
+}
+
+model SaleItemBatch {
+  id         String       @id @default(cuid())
+  saleItemId String
+  batchId    String
+  quantity   Int
+  saleItem   SaleItem     @relation(fields: [saleItemId], references: [id], onDelete: Cascade)
+  batch      ProductBatch @relation(fields: [batchId], references: [id])
+  @@index([saleItemId])
+  @@index([batchId])
 }
 
 // ---------- Audit ----------

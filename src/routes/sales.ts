@@ -6,6 +6,7 @@ import { resolveStore } from "../lib/store";
 import { requireAuth } from "../middleware/auth";
 import { requirePermission } from "../middleware/permission";
 import { requireAnyPermission } from "../middleware/anyPermission";
+import { BatchAllocation, deductFefoInTx, FefoStockError, isBatchExpired, syncProductStockLevel } from "../services/fefo";
 
 export const salesRouter = Router();
 salesRouter.use(requireAuth);
@@ -23,31 +24,59 @@ salesRouter.get("/products", requirePermission("sales.create"), async (req, res)
   const today = startOfToday();
   const rows = await prisma.product.findMany({
     where: {
-      businessId: req.user!.businessId, active: true,
+      businessId: req.user!.businessId,
+      active: true,
       ...(categoryId && { categoryId }),
       ...(search && {
         OR: [
+          { barcode: search },
           { name: { contains: search, mode: "insensitive" as const } },
           { sku: { contains: search, mode: "insensitive" as const } },
-          { barcode: { contains: search } },
-        ]
+        ],
       }),
     },
-    include: { category: true, stock: { where: { storeId } } }, orderBy: { name: "asc" }, take: 60,
+    include: {
+      category: true,
+      stock: { where: { storeId } },
+      batches: {
+        where: { storeId, remainingQuantity: { gt: 0 } },
+        orderBy: [{ expiryDate: "asc" }, { receivedAt: "asc" }, { createdAt: "asc" }],
+      },
+    },
+    orderBy: { name: "asc" }, take: 60,
   });
   res.json(rows.map((p) => {
-    const days = p.expiryDate ? Math.ceil((p.expiryDate.getTime() - today.getTime()) / DAY) : null;
+    const sellableBatches = p.batches.filter((b) => !isBatchExpired(b.expiryDate, today));
+    const sellableQty = p.batches.length > 0
+      ? sellableBatches.reduce((sum, b) => sum + b.remainingQuantity, 0)
+      : (p.stock[0]?.quantity ?? 0);
+    const expiredQty = p.batches
+      .filter((b) => isBatchExpired(b.expiryDate, today))
+      .reduce((sum, b) => sum + b.remainingQuantity, 0);
+
+    const earliestSellable = sellableBatches.find((b) => b.expiryDate != null)?.expiryDate ?? null;
+    const earliestAny = p.batches.find((b) => b.expiryDate != null)?.expiryDate ?? p.expiryDate;
+    const effectiveExp = earliestSellable ?? earliestAny;
+    const days = effectiveExp ? Math.ceil((effectiveExp.getTime() - today.getTime()) / DAY) : null;
+    const hasExpiredOnly = sellableQty === 0 && expiredQty > 0;
+
     return {
       id: p.id, name: p.name, price: Number(p.price), barcode: p.barcode,
-      quantity: p.stock[0]?.quantity ?? 0, category: p.category?.name ?? null, daysToExpiry: days,
-      expiry: days === null ? "none" : days < 0 ? "expired" : days <= 7 ? "critical" : days <= 30 ? "warning" : "ok",
+      quantity: sellableQty, expiredQuantity: expiredQty,
+      category: p.category?.name ?? null, daysToExpiry: days,
+      expiry: hasExpiredOnly ? "expired" : days === null ? "none" : days < 0 ? "expired" : days <= 7 ? "critical" : days <= 30 ? "warning" : "ok",
     };
   }));
 });
 
 // ---------- Receipt shape shared by create / reprint ----------
 const receiptInclude = {
-  items: { include: { product: { select: { name: true } } } },
+  items: {
+    include: {
+      product: { select: { name: true } },
+      batchAllocations: { include: { batch: { select: { batchNumber: true, expiryDate: true } } } },
+    },
+  },
   cashier: { select: { fullName: true } },
   store: { select: { name: true, location: true } },
   customer: { select: { fullName: true } },
@@ -61,7 +90,16 @@ async function toReceipt(s: Prisma.SaleGetPayload<{ include: typeof receiptInclu
     status: s.status, refundedAt: s.refundedAt, refundReason: s.refundReason,
     business: { name: b?.name ?? "", phone: b?.phone ?? null, address: b?.address ?? null },
     store: s.store.name, cashier: s.cashier.fullName, customer: s.customer?.fullName ?? null,
-    items: s.items.map((i) => ({ name: i.product.name, quantity: i.quantity, unitPrice: Number(i.unitPrice) })),
+    items: s.items.map((i) => ({
+      name: i.product.name,
+      quantity: i.quantity,
+      unitPrice: Number(i.unitPrice),
+      batches: i.batchAllocations.map((a) => ({
+        batchNumber: a.batch.batchNumber,
+        expiryDate: a.batch.expiryDate,
+        quantity: a.quantity,
+      })),
+    })),
     subtotal: round2(total + discount), discount, total,
   };
 }
@@ -87,17 +125,9 @@ salesRouter.post("/", requirePermission("sales.create"), async (req, res) => {
 
   // Prices ALWAYS come from the database, never from the browser.
   const products = await prisma.product.findMany({
-    where: { id: { in: [...wanted.keys()] }, businessId: u.businessId, active: true }, include: { stock: { where: { storeId } } },
+    where: { id: { in: [...wanted.keys()] }, businessId: u.businessId, active: true },
   });
   if (products.length !== wanted.size) return res.status(400).json({ error: "One or more products are no longer available" });
-
-  const today = startOfToday();
-  for (const pr of products) {
-    const qty = wanted.get(pr.id)!;
-    const have = pr.stock[0]?.quantity ?? 0;
-    if (pr.expiryDate && pr.expiryDate < today) return res.status(400).json({ error: `“${pr.name}” has expired and can't be sold` });
-    if (qty > have) return res.status(400).json({ error: `Only ${have} of “${pr.name}” in stock` });
-  }
 
   const subtotal = round2(products.reduce((s, pr) => s + Number(pr.price) * wanted.get(pr.id)!, 0));
   const discount = round2(d.discount);
@@ -108,21 +138,42 @@ salesRouter.post("/", requirePermission("sales.create"), async (req, res) => {
   if (d.customerId && !(await prisma.customer.findFirst({ where: { id: d.customerId, businessId: u.businessId } })))
     return res.status(400).json({ error: "Customer not found" });
 
+  const today = startOfToday();
   try {
     const sale = await prisma.$transaction(async (tx) => {
+      const allocMap = new Map<string, BatchAllocation[]>();
       for (const pr of products) {
         const qty = wanted.get(pr.id)!;
-        // Only decrements if enough stock is STILL there (two tills can't oversell the last item).
-        const r = await tx.stockLevel.updateMany({ where: { storeId, productId: pr.id, quantity: { gte: qty } }, data: { quantity: { decrement: qty } } });
-        if (r.count !== 1) throw new SaleError(`Not enough stock for “${pr.name}”`);
+        const allocs = await deductFefoInTx(tx, {
+          businessId: u.businessId,
+          storeId,
+          productId: pr.id,
+          productName: pr.name,
+          quantity: qty,
+          today,
+        });
+        allocMap.set(pr.id, allocs);
       }
+
       const count = await tx.sale.count({ where: { businessId: u.businessId } });
       return tx.sale.create({
         data: {
           businessId: u.businessId, storeId, cashierId: u.id, customerId: d.customerId || null,
           discount, total: round2(subtotal - discount), paymentMethod: d.paymentMethod,
           receiptNo: `RC-${String(count + 1).padStart(6, "0")}`,
-          items: { create: products.map((pr) => ({ productId: pr.id, quantity: wanted.get(pr.id)!, unitPrice: pr.price })) },
+          items: {
+            create: products.map((pr) => ({
+              productId: pr.id,
+              quantity: wanted.get(pr.id)!,
+              unitPrice: pr.price,
+              batchAllocations: {
+                create: (allocMap.get(pr.id) ?? []).map((a) => ({
+                  batchId: a.batchId,
+                  quantity: a.quantity,
+                })),
+              },
+            })),
+          },
         },
         include: receiptInclude,
       });
@@ -132,7 +183,7 @@ salesRouter.post("/", requirePermission("sales.create"), async (req, res) => {
     });
     res.status(201).json(await toReceipt(sale));
   } catch (e) {
-    if (e instanceof SaleError) return res.status(400).json({ error: e.message });
+    if (e instanceof SaleError || e instanceof FefoStockError) return res.status(400).json({ error: e.message });
     if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") return res.status(409).json({ error: "Two sales were saved at once. Please try again." });
     throw e;
   }
@@ -182,18 +233,35 @@ salesRouter.post("/:id/refund", requirePermission("sales.refund"), async (req, r
   const u = req.user!;
   const existing = await prisma.sale.findFirst({
     where: { id: req.params.id, businessId: u.businessId },
-    include: { items: true },
+    include: { items: { include: { batchAllocations: true } } },
   });
   if (!existing) return res.status(404).json({ error: "Sale not found" });
   if (existing.status === "REFUNDED") return res.status(400).json({ error: "This sale has already been refunded" });
 
   const updated = await prisma.$transaction(async (tx) => {
     for (const item of existing.items) {
-      await tx.stockLevel.upsert({
-        where: { storeId_productId: { storeId: existing.storeId, productId: item.productId } },
-        update: { quantity: { increment: item.quantity } },
-        create: { storeId: existing.storeId, productId: item.productId, quantity: item.quantity },
-      });
+      if (item.batchAllocations.length > 0) {
+        for (const alloc of item.batchAllocations) {
+          await tx.productBatch.update({
+            where: { id: alloc.batchId },
+            data: { remainingQuantity: { increment: alloc.quantity } },
+          });
+        }
+        await syncProductStockLevel(tx, existing.storeId, item.productId);
+      } else {
+        // Legacy pre-FEFO sale fallback: restore into StockLevel and a return batch
+        await tx.productBatch.create({
+          data: {
+            businessId: u.businessId,
+            storeId: existing.storeId,
+            productId: item.productId,
+            batchNumber: `RET-${existing.receiptNo ?? existing.id.slice(-6)}`,
+            quantityReceived: item.quantity,
+            remainingQuantity: item.quantity,
+          },
+        });
+        await syncProductStockLevel(tx, existing.storeId, item.productId);
+      }
     }
     const sale = await tx.sale.update({
       where: { id: existing.id },
